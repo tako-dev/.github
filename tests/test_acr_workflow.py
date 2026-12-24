@@ -135,7 +135,7 @@ class TestAcrWorkflowStaticSafety(unittest.TestCase):
             r"BEGIN (RSA|OPENSSH|EC) PRIVATE KEY",
         ]
         for file_path in REPO_ROOT.rglob("*"):
-            if not file_path.is_file() or ".git" in file_path.parts or file_path == pathlib.Path(__file__).resolve():
+            if not file_path.is_file() or ".git" in file_path.parts or "__pycache__" in file_path.parts or file_path == pathlib.Path(__file__).resolve():
                 continue
             content = file_path.read_text(encoding="utf-8", errors="ignore")
             for pattern in forbidden_patterns:
