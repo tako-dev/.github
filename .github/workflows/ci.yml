@@ -1,0 +1,48 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML
+        run: python3 -m pip install --quiet pyyaml
+      - name: Run workflow validation & unit tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
+
+  smoke-reusable-single-label:
+    needs: validate
+    uses: ./.github/workflows/acr-build-push.yml
+    with:
+      image_name: template-smoke
+      dockerfile: tests/fixtures/Dockerfile.smoke
+      context: tests/fixtures
+      runner: ubuntu-latest
+      push: false
+      extra_tags: ""
+      use_gha_cache: false
+
+  smoke-reusable-json-array:
+    needs: validate
+    uses: ./.github/workflows/acr-build-push.yml
+    with:
+      image_name: template-smoke-array
+      dockerfile: tests/fixtures/Dockerfile.smoke
+      context: tests/fixtures
+      runner: '["ubuntu-latest"]'
+      push: false
+      extra_tags: ""
+      use_gha_cache: false
