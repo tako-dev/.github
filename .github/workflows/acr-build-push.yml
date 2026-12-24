@@ -1,0 +1,673 @@
+name: Reusable ACR Build & Push
+
+on:
+  workflow_call:
+    inputs:
+      image_name:
+        description: "Image repository name under <registry>/<namespace>/<image_name> (e.g. tako-hub)"
+        required: true
+        type: string
+      registry:
+        description: "Container registry host"
+        required: false
+        type: string
+        default: "registry.cn-hongkong.aliyuncs.com"
+      namespace:
+        description: "Registry namespace"
+        required: false
+        type: string
+        default: "shiroha"
+      dockerfile:
+        description: "Path to Dockerfile"
+        required: false
+        type: string
+        default: "Dockerfile"
+      context:
+        description: "Docker build context path"
+        required: false
+        type: string
+        default: "."
+      platforms:
+        description: "Target platforms (comma-separated, e.g. linux/amd64)"
+        required: false
+        type: string
+        default: "linux/amd64"
+      runner:
+        description: "Runner label or JSON label array string (e.g. 'tako-build', 'ubuntu-latest', or '[\"self-hosted\",\"Linux\",\"X64\"]')"
+        required: false
+        type: string
+        default: "tako-build"
+      builder:
+        description: "Persistent Buildx builder name to reuse when present on runner"
+        required: false
+        type: string
+        default: "tako-ci"
+      tag:
+        description: "Explicit image tag (empty = auto-generate from git tag or <tag_prefix|image_name>-<UTC>-g<shortSHA>)"
+        required: false
+        type: string
+        default: ""
+      tag_prefix:
+        description: "Prefix for auto-generated tags when not triggered by a git tag (defaults to image_name)"
+        required: false
+        type: string
+        default: ""
+      extra_tags:
+        description: "Comma-separated extra tags to attach (e.g. 'latest', 'tako-latest', or '' for none)"
+        required: false
+        type: string
+        default: "latest"
+      build_args:
+        description: "Newline-separated KEY=VALUE Docker build arguments"
+        required: false
+        type: string
+        default: ""
+      inject_version_build_args:
+        description: "Pass DEPLOYMENT_VERSION=<tag> and GIT_SHA=<sha> as Docker build args"
+        required: false
+        type: boolean
+        default: false
+      push:
+        description: "Push built image to registry (set false for PR build-only validation)"
+        required: false
+        type: boolean
+        default: true
+      require_main_ancestor:
+        description: "Require HEAD to be an ancestor of origin/main before building"
+        required: false
+        type: boolean
+        default: false
+      provenance:
+        description: "Attach SLSA provenance attestation (keep false for plain single-arch manifests)"
+        required: false
+        type: boolean
+        default: false
+      sbom:
+        description: "Attach SBOM attestation (keep false for plain single-arch manifests)"
+        required: false
+        type: boolean
+        default: false
+      cache_scope:
+        description: "GitHub Actions Buildx cache scope when falling back to GitHub-hosted runners (defaults to image_name)"
+        required: false
+        type: string
+        default: ""
+      use_gha_cache:
+        description: "Enable type=gha Buildx cache when running on GitHub-hosted runners without a persistent builder"
+        required: false
+        type: boolean
+        default: true
+      host_acr_auth_fallback:
+        description: "On self-hosted runners, allow host-managed Docker credential helper or config when ACR secrets are omitted"
+        required: false
+        type: boolean
+        default: true
+      submodules:
+        description: "Checkout submodules setting ('false', 'true', or 'recursive')"
+        required: false
+        type: string
+        default: "false"
+      timeout_minutes:
+        description: "Job timeout in minutes"
+        required: false
+        type: number
+        default: 40
+      notify_release:
+        description: "Trigger release controller webhook after pushing the image"
+        required: false
+        type: boolean
+        default: false
+      release_mode:
+        description: "Release notification protocol: 'hq-signed' (release-webhook-v1) or 'n8n-legacy'"
+        required: false
+        type: string
+        default: "hq-signed"
+      release_rep_id:
+        description: "Release controller rep_id (defaults to image_name)"
+        required: false
+        type: string
+        default: ""
+      release_webhook_url:
+        description: "HQ Release Controller webhook URL (used when release_mode=hq-signed)"
+        required: false
+        type: string
+        default: "https://hq.shiroha.tech/api/release/webhook"
+      release_immediate:
+        description: "Request immediate release (bypass low-peak queue if supported)"
+        required: false
+        type: boolean
+        default: false
+
+    secrets:
+      ALIYUN_REGISTRY_USERNAME:
+        description: "ACR registry username (optional on self-hosted runners with host-managed ACR auth)"
+        required: false
+      ALIYUN_REGISTRY_PASSWORD:
+        description: "ACR registry password (optional on self-hosted runners with host-managed ACR auth)"
+        required: false
+      HQ_RELEASE_WEBHOOK_SECRET:
+        description: "HMAC-SHA256 signing secret for release-webhook-v1 (required when notify_release=true and release_mode=hq-signed)"
+        required: false
+      N8N_DEPLOY_WEBHOOK:
+        description: "Legacy n8n deploy webhook URL (required when notify_release=true and release_mode=n8n-legacy)"
+        required: false
+
+    outputs:
+      image:
+        description: "Full primary image reference (<registry>/<namespace>/<image_name>:<tag>)"
+        value: ${{ jobs.build-and-push.outputs.image }}
+      tag:
+        description: "Resolved primary image tag"
+        value: ${{ jobs.build-and-push.outputs.tag }}
+      digest:
+        description: "Pushed image manifest digest (empty when push=false)"
+        value: ${{ jobs.build-and-push.outputs.digest }}
+      auth_mode:
+        description: "ACR authentication mode used (secrets | host-cred-helper | host-creds-store | host-docker-config | skipped)"
+        value: ${{ jobs.build-and-push.outputs.auth_mode }}
+      deployment_id:
+        description: "Release deployment ID when notify_release=true and release_mode=hq-signed"
+        value: ${{ jobs.build-and-push.outputs.deployment_id }}
+      deployment_state:
+        description: "Release deployment state when notify_release=true and release_mode=hq-signed"
+        value: ${{ jobs.build-and-push.outputs.deployment_state }}
+      deployment_mode:
+        description: "Release deployment mode when notify_release=true and release_mode=hq-signed"
+        value: ${{ jobs.build-and-push.outputs.deployment_mode }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-push:
+    name: Build & Push (${{ inputs.image_name }})
+    runs-on: ${{ inputs.runner == '' && 'tako-build' || (startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner) }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      tag: ${{ steps.meta.outputs.tag }}
+      digest: ${{ steps.build.outputs.digest }}
+      auth_mode: ${{ steps.auth.outputs.auth_mode }}
+      deployment_id: ${{ steps.release.outputs.deployment_id }}
+      deployment_state: ${{ steps.release.outputs.deployment_state }}
+      deployment_mode: ${{ steps.release.outputs.deployment_mode }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ inputs.require_main_ancestor && 0 || 1 }}
+          submodules: ${{ inputs.submodules }}
+
+      - name: Validate inputs and resolve tag
+        id: meta
+        env:
+          INPUT_REGISTRY: ${{ inputs.registry }}
+          INPUT_NAMESPACE: ${{ inputs.namespace }}
+          INPUT_IMAGE_NAME: ${{ inputs.image_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TAG_PREFIX: ${{ inputs.tag_prefix }}
+          INPUT_EXTRA_TAGS: ${{ inputs.extra_tags }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+          INPUT_BUILDER: ${{ inputs.builder }}
+          INPUT_RELEASE_MODE: ${{ inputs.release_mode }}
+          INPUT_RELEASE_REP_ID: ${{ inputs.release_rep_id }}
+          INPUT_CACHE_SCOPE: ${{ inputs.cache_scope }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import datetime, os, re, subprocess, sys
+
+          def require_match(name: str, value: str, pattern: str) -> str:
+              if not re.fullmatch(pattern, value):
+                  sys.stderr.write(f"::error::Invalid {name}: {value!r}\n")
+                  raise SystemExit(1)
+              return value
+
+          registry = require_match("registry", os.environ["INPUT_REGISTRY"].strip(), r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+          namespace = require_match("namespace", os.environ["INPUT_NAMESPACE"].strip(), r"[a-z0-9][a-z0-9._/-]{0,127}")
+          image_name = require_match("image_name", os.environ["INPUT_IMAGE_NAME"].strip(), r"[a-z0-9][a-z0-9._/-]{0,127}")
+          platforms = require_match("platforms", os.environ["INPUT_PLATFORMS"].strip(), r"[a-z0-9/_,.-]{1,128}")
+
+          builder = os.environ["INPUT_BUILDER"].strip()
+          if builder:
+              require_match("builder", builder, r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+          release_mode = os.environ["INPUT_RELEASE_MODE"].strip()
+          if release_mode not in ("hq-signed", "n8n-legacy"):
+              sys.stderr.write(f"::error::Invalid release_mode: {release_mode!r} (expected 'hq-signed' or 'n8n-legacy')\n")
+              raise SystemExit(1)
+
+          tag = os.environ["INPUT_TAG"].strip()
+          if not tag:
+              github_ref = os.environ.get("GITHUB_REF", "")
+              github_ref_name = os.environ.get("GITHUB_REF_NAME", "")
+              if github_ref.startswith("refs/tags/") and github_ref_name:
+                  tag = github_ref_name
+              else:
+                  prefix = os.environ["INPUT_TAG_PREFIX"].strip() or image_name.rsplit("/", 1)[-1]
+                  require_match("tag_prefix", prefix, r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+                  sha = os.environ.get("GITHUB_SHA", "").strip()
+                  if len(sha) >= 7:
+                      short_sha = sha[:7]
+                  else:
+                      short_sha = subprocess.check_output(
+                          ["git", "rev-parse", "--short=7", "HEAD"], text=True
+                      ).strip()
+                  utc_stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M")
+                  tag = f"{prefix}-{utc_stamp}-g{short_sha}"
+
+          require_match("tag", tag, r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
+
+          extra_tags_raw = os.environ["INPUT_EXTRA_TAGS"].strip()
+          cleaned_extras = []
+          if extra_tags_raw:
+              for part in extra_tags_raw.split(","):
+                  item = part.strip()
+                  if not item:
+                      continue
+                  require_match("extra_tags item", item, r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
+                  if item != tag and item not in cleaned_extras:
+                      cleaned_extras.append(item)
+
+          rep_id = os.environ["INPUT_RELEASE_REP_ID"].strip() or image_name.rsplit("/", 1)[-1]
+          require_match("release_rep_id", rep_id, r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+          cache_scope = os.environ["INPUT_CACHE_SCOPE"].strip() or image_name.replace("/", "-")
+          require_match("cache_scope", cache_scope, r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+          full_repo = f"{registry}/{namespace}/{image_name}"
+          print(f"registry={registry}")
+          print(f"full_repo={full_repo}")
+          print(f"tag={tag}")
+          print(f"extra_tags={','.join(cleaned_extras)}")
+          print(f"image={full_repo}:{tag}")
+          print(f"platforms={platforms}")
+          print(f"builder={builder}")
+          print(f"release_mode={release_mode}")
+          print(f"rep_id={rep_id}")
+          print(f"cache_scope={cache_scope}")
+          PY
+
+      - name: Verify commit is on origin/main
+        if: ${{ inputs.require_main_ancestor }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::Refusing to build from $(git rev-parse --short HEAD): commit is not an ancestor of origin/main."
+            exit 1
+          fi
+
+      - name: Configure ACR authentication
+        id: auth
+        env:
+          SHOULD_PUSH: ${{ inputs.push }}
+          REGISTRY: ${{ steps.meta.outputs.registry }}
+          RUNNER_ENV: ${{ runner.environment }}
+          HOST_FALLBACK: ${{ inputs.host_acr_auth_fallback }}
+          ACR_USER: ${{ secrets.ALIYUN_REGISTRY_USERNAME }}
+          ACR_PASS: ${{ secrets.ALIYUN_REGISTRY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ "${SHOULD_PUSH}" != "true" ]; then
+            echo "auth_mode=skipped" >> "$GITHUB_OUTPUT"
+            echo "Skipping registry login (push=false)"
+            exit 0
+          fi
+
+          if [ -n "${ACR_USER:-}" ] && [ -n "${ACR_PASS:-}" ]; then
+            TMP_DOCKER_CONFIG="$(mktemp -d "${RUNNER_TEMP:-/tmp}/acr-docker-cfg.XXXXXX")"
+            chmod 700 "$TMP_DOCKER_CONFIG"
+            # Preserve persistent Buildx builders (e.g. tako-ci) when using an isolated DOCKER_CONFIG.
+            HOST_DOCKER_DIR="${DOCKER_CONFIG:-$HOME/.docker}"
+            if [ -d "${HOST_DOCKER_DIR}/buildx" ]; then
+              ln -s "${HOST_DOCKER_DIR}/buildx" "${TMP_DOCKER_CONFIG}/buildx"
+            fi
+            printf '%s' "$ACR_PASS" | DOCKER_CONFIG="$TMP_DOCKER_CONFIG" docker login \
+              "$REGISTRY" \
+              -u "$ACR_USER" \
+              --password-stdin
+            {
+              echo "DOCKER_CONFIG=${TMP_DOCKER_CONFIG}"
+              echo "ACR_TMP_DOCKER_CONFIG=${TMP_DOCKER_CONFIG}"
+            } >> "$GITHUB_ENV"
+            echo "auth_mode=secrets" >> "$GITHUB_OUTPUT"
+            echo "Authenticated to ${REGISTRY} via Actions secrets (isolated DOCKER_CONFIG)"
+            exit 0
+          fi
+
+          if [ -n "${ACR_USER:-}" ] || [ -n "${ACR_PASS:-}" ]; then
+            echo "::error::Only one of ALIYUN_REGISTRY_USERNAME / ALIYUN_REGISTRY_PASSWORD is set. Provide both or omit both to use host-managed ACR auth on self-hosted runners."
+            exit 1
+          fi
+
+          if [ "${RUNNER_ENV}" = "self-hosted" ] && [ "${HOST_FALLBACK}" = "true" ]; then
+            MODE="$(python3 - <<'PY'
+          import json, os, pathlib, sys
+
+          registry = os.environ["REGISTRY"]
+          cfg_dir = os.environ.get("DOCKER_CONFIG") or str(pathlib.Path.home() / ".docker")
+          cfg_path = pathlib.Path(cfg_dir) / "config.json"
+          if not cfg_path.is_file():
+              sys.stderr.write(
+                  f"::error::No ACR secrets provided and host Docker config not found at {cfg_path}. "
+                  f"Configure org/repo secrets (ALIYUN_REGISTRY_USERNAME/PASSWORD) or install host ACR credential helper.\n"
+              )
+              raise SystemExit(1)
+
+          try:
+              data = json.loads(cfg_path.read_text(encoding="utf-8"))
+          except Exception as exc:
+              sys.stderr.write(f"::error::Failed to parse host Docker config keys ({type(exc).__name__}).\n")
+              raise SystemExit(1)
+
+          # Key-only inspection: never read or emit any credential value.
+          cred_helpers = data.get("credHelpers")
+          if isinstance(cred_helpers, dict) and (cred_helpers.get(registry) or cred_helpers.get(f"https://{registry}")):
+              print("host-cred-helper")
+              raise SystemExit(0)
+
+          creds_store = data.get("credsStore")
+          if isinstance(creds_store, str) and creds_store.strip():
+              print("host-creds-store")
+              raise SystemExit(0)
+
+          auths = data.get("auths")
+          if isinstance(auths, dict):
+              for key in (registry, f"https://{registry}", f"https://{registry}/v1/", f"https://{registry}/v2/"):
+                  entry = auths.get(key)
+                  if isinstance(entry, dict) and len(entry) > 0:
+                      print("host-docker-config")
+                      raise SystemExit(0)
+
+          sys.stderr.write(
+              f"::error::No ACR secrets provided and host Docker config has no credHelper, credsStore, or auth entry for {registry}. "
+              f"Configure org secrets (secrets: inherit) or provision the host ACR credential helper on this self-hosted runner.\n"
+          )
+          raise SystemExit(1)
+          PY
+          )"
+            echo "auth_mode=${MODE}" >> "$GITHUB_OUTPUT"
+            echo "Using host-managed ACR authentication (${MODE}) for ${REGISTRY}"
+            exit 0
+          fi
+
+          echo "::error::ALIYUN_REGISTRY_USERNAME and ALIYUN_REGISTRY_PASSWORD secrets are required on ${RUNNER_ENV} runners (or when host_acr_auth_fallback=false)."
+          exit 1
+
+      - name: Detect persistent Buildx builder
+        id: builder
+        env:
+          BUILDER_NAME: ${{ steps.meta.outputs.builder }}
+        run: |
+          set -euo pipefail
+          if [ -n "${BUILDER_NAME:-}" ] && docker buildx inspect "$BUILDER_NAME" >/dev/null 2>&1; then
+            echo "use_persistent=true" >> "$GITHUB_OUTPUT"
+            echo "Reusing persistent Buildx builder: ${BUILDER_NAME}"
+          else
+            echo "use_persistent=false" >> "$GITHUB_OUTPUT"
+            echo "Persistent Buildx builder '${BUILDER_NAME:-}' not present; will set up ephemeral Buildx"
+          fi
+
+      - name: Setup ephemeral Buildx
+        if: ${{ steps.builder.outputs.use_persistent != 'true' }}
+        uses: docker/setup-buildx-action@v3
+        with:
+          cleanup: false
+
+      - name: Build and push image
+        id: build
+        env:
+          FULL_REPO: ${{ steps.meta.outputs.full_repo }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          EXTRA_TAGS: ${{ steps.meta.outputs.extra_tags }}
+          PLATFORMS: ${{ steps.meta.outputs.platforms }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          CONTEXT: ${{ inputs.context }}
+          BUILD_ARGS_RAW: ${{ inputs.build_args }}
+          INJECT_VERSION_ARGS: ${{ inputs.inject_version_build_args }}
+          SHOULD_PUSH: ${{ inputs.push }}
+          PROVENANCE: ${{ inputs.provenance }}
+          SBOM: ${{ inputs.sbom }}
+          USE_PERSISTENT_BUILDER: ${{ steps.builder.outputs.use_persistent }}
+          BUILDER_NAME: ${{ steps.meta.outputs.builder }}
+          RUNNER_ENV: ${{ runner.environment }}
+          USE_GHA_CACHE: ${{ inputs.use_gha_cache }}
+          CACHE_SCOPE: ${{ steps.meta.outputs.cache_scope }}
+        run: |
+          set -euo pipefail
+          METADATA_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/buildx-meta.XXXXXX.json")"
+          trap 'rm -f "$METADATA_FILE"' EXIT
+
+          args=(
+            --platform "$PLATFORMS"
+            --file "$DOCKERFILE"
+            --provenance="$PROVENANCE"
+            --sbom="$SBOM"
+          )
+
+          if [ "$USE_PERSISTENT_BUILDER" = "true" ]; then
+            args+=(--builder "$BUILDER_NAME")
+          elif [ "$RUNNER_ENV" = "github-hosted" ] && [ "$USE_GHA_CACHE" = "true" ]; then
+            args+=(
+              "--cache-from=type=gha,scope=${CACHE_SCOPE}"
+              "--cache-to=type=gha,mode=max,scope=${CACHE_SCOPE}"
+            )
+          fi
+
+          if [ "$INJECT_VERSION_ARGS" = "true" ]; then
+            args+=(
+              --build-arg "DEPLOYMENT_VERSION=${TAG}"
+              --build-arg "GIT_SHA=${GITHUB_SHA}"
+            )
+          fi
+
+          if [ -n "${BUILD_ARGS_RAW:-}" ]; then
+            while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+              line="${raw_line%$'\r'}"
+              trimmed="$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+              if [ -z "$trimmed" ] || [[ "$trimmed" == \#* ]]; then
+                continue
+              fi
+              if [[ "$trimmed" != *=* ]]; then
+                echo "::error::Invalid build_args entry (expected KEY=VALUE): ${trimmed}"
+                exit 1
+              fi
+              key="${trimmed%%=*}"
+              if ! [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+                echo "::error::Invalid build_args key: ${key}"
+                exit 1
+              fi
+              args+=(--build-arg "$trimmed")
+            done <<< "$BUILD_ARGS_RAW"
+          fi
+
+          if [ "$SHOULD_PUSH" = "true" ]; then
+            args+=(--push --metadata-file "$METADATA_FILE")
+            args+=(-t "${FULL_REPO}:${TAG}")
+            if [ -n "${EXTRA_TAGS:-}" ]; then
+              IFS=',' read -r -a extras <<< "$EXTRA_TAGS"
+              for extra in "${extras[@]}"; do
+                if [ -n "$extra" ]; then
+                  args+=(-t "${FULL_REPO}:${extra}")
+                fi
+              done
+            fi
+          fi
+
+          docker buildx build "${args[@]}" "$CONTEXT"
+
+          DIGEST=""
+          if [ "$SHOULD_PUSH" = "true" ] && [ -s "$METADATA_FILE" ]; then
+            DIGEST="$(python3 - "$METADATA_FILE" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          print(data.get("containerimage.digest", ""))
+          PY
+          )"
+          fi
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Cleanup isolated Docker config
+        if: always() && env.ACR_TMP_DOCKER_CONFIG != ''
+        run: |
+          set -euo pipefail
+          # Only remove the temporary directory itself (unlink buildx symlink without touching target cache).
+          rm -rf "$ACR_TMP_DOCKER_CONFIG"
+
+      - name: Trigger release notification
+        id: release
+        if: ${{ inputs.push && inputs.notify_release }}
+        env:
+          RELEASE_MODE: ${{ steps.meta.outputs.release_mode }}
+          REP_ID: ${{ steps.meta.outputs.rep_id }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          HQ_RELEASE_WEBHOOK_URL: ${{ inputs.release_webhook_url }}
+          HQ_RELEASE_WEBHOOK_SECRET: ${{ secrets.HQ_RELEASE_WEBHOOK_SECRET }}
+          N8N_DEPLOY_WEBHOOK: ${{ secrets.N8N_DEPLOY_WEBHOOK }}
+          IMMEDIATE: ${{ inputs.release_immediate }}
+        run: |
+          set -euo pipefail
+          BODY_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/release-body.XXXXXX.json")"
+          RESP_FILE="$(mktemp "${RUNNER_TEMP:-/tmp}/release-resp.XXXXXX.json")"
+          trap 'rm -f "$BODY_FILE" "$RESP_FILE"' EXIT
+
+          if [ "$RELEASE_MODE" = "hq-signed" ]; then
+            if [ -z "${HQ_RELEASE_WEBHOOK_SECRET:-}" ]; then
+              echo "::error::HQ_RELEASE_WEBHOOK_SECRET is required when notify_release=true and release_mode=hq-signed"
+              exit 1
+            fi
+            COMMIT_TITLE="$(git log -1 --pretty=%s 2>/dev/null || echo "deploy ${TAG}")"
+            export COMMIT_TITLE BODY_FILE
+
+            HEADERS="$(python3 - <<'PY'
+          import hashlib, hmac, json, os, secrets, time
+
+          secret = os.environ["HQ_RELEASE_WEBHOOK_SECRET"].strip()
+          if not secret:
+              raise SystemExit("HQ_RELEASE_WEBHOOK_SECRET is empty after trimming")
+
+          payload = {
+              "rep_id": os.environ["REP_ID"],
+              "rep_url": os.environ["TAG"],
+              "git_sha": os.environ.get("GITHUB_SHA", ""),
+              "actor": f"gha:{os.environ.get('GITHUB_ACTOR', 'unknown')}",
+              "change_summary": (os.environ.get("COMMIT_TITLE") or "")[:300],
+              "immediate": os.environ.get("IMMEDIATE", "false").lower() == "true",
+          }
+          raw_body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+          with open(os.environ["BODY_FILE"], "wb") as fh:
+              fh.write(raw_body)
+
+          ts = str(int(time.time()))
+          nonce = secrets.token_hex(16)
+          body_sha = hashlib.sha256(raw_body).hexdigest()
+          canonical = f"{ts}.{nonce}.{body_sha}".encode("utf-8")
+          sig = hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+
+          print(f"{ts} {nonce} v1={sig}")
+          PY
+          )"
+            read -r REL_TS REL_NONCE REL_SIG <<< "$HEADERS"
+
+            HTTP_CODE="$(curl -sS -X POST "$HQ_RELEASE_WEBHOOK_URL" \
+              -H "Content-Type: application/json" \
+              -H "X-Release-Timestamp: ${REL_TS}" \
+              -H "X-Release-Nonce: ${REL_NONCE}" \
+              -H "X-Release-Signature: ${REL_SIG}" \
+              --data-binary "@${BODY_FILE}" \
+              -o "$RESP_FILE" \
+              -w "%{http_code}" \
+              --max-time 30)"
+
+            echo "Release webhook response (HTTP ${HTTP_CODE}): $(cat "$RESP_FILE")"
+            if [ "$HTTP_CODE" != "200" ] && [ "$HTTP_CODE" != "202" ]; then
+              echo "::error::HQ Release Controller rejected request with HTTP ${HTTP_CODE}"
+              exit 1
+            fi
+
+            python3 - "$RESP_FILE" <<'PY' >> "$GITHUB_OUTPUT"
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          if data.get("ok") is not True:
+              sys.stderr.write("::error::Release controller response did not return ok=true\n")
+              raise SystemExit(1)
+          dep = data.get("deployment") or {}
+          print(f"deployment_id={dep.get('deployment_id', 'unknown')}")
+          print(f"deployment_state={dep.get('state', 'unknown')}")
+          print(f"deployment_mode={dep.get('mode', 'unknown')}")
+          PY
+          else
+            if [ -z "${N8N_DEPLOY_WEBHOOK:-}" ]; then
+              echo "::error::N8N_DEPLOY_WEBHOOK is required when notify_release=true and release_mode=n8n-legacy"
+              exit 1
+            fi
+            python3 - <<'PY' > "$BODY_FILE"
+          import json, os
+          print(json.dumps({"rep_id": os.environ["REP_ID"], "rep_url": os.environ["TAG"]}))
+          PY
+            HTTP_CODE="$(curl -sS -X POST "$N8N_DEPLOY_WEBHOOK" \
+              -H "Content-Type: application/json" \
+              --data-binary "@${BODY_FILE}" \
+              -o "$RESP_FILE" \
+              -w "%{http_code}" \
+              --max-time 30)"
+
+            echo "Legacy n8n webhook response (HTTP ${HTTP_CODE}): $(cat "$RESP_FILE")"
+            if [ "$HTTP_CODE" != "200" ]; then
+              echo "::error::Legacy n8n webhook rejected request with HTTP ${HTTP_CODE}"
+              exit 1
+            fi
+            python3 - "$RESP_FILE" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          if data.get("ok") is not True:
+              sys.stderr.write("::error::Legacy n8n webhook did not return ok=true\n")
+              raise SystemExit(1)
+          PY
+            {
+              echo "deployment_id=n8n-queued"
+              echo "deployment_state=queued"
+              echo "deployment_mode=n8n-legacy"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Write job summary
+        if: always()
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          EXTRA_TAGS: ${{ steps.meta.outputs.extra_tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          AUTH_MODE: ${{ steps.auth.outputs.auth_mode }}
+          USE_PERSISTENT: ${{ steps.builder.outputs.use_persistent }}
+          BUILDER_NAME: ${{ steps.meta.outputs.builder }}
+          SHOULD_PUSH: ${{ inputs.push }}
+          NOTIFY_RELEASE: ${{ inputs.notify_release }}
+          RELEASE_OUTCOME: ${{ steps.release.outcome }}
+          DEPLOYMENT_ID: ${{ steps.release.outputs.deployment_id }}
+          DEPLOYMENT_STATE: ${{ steps.release.outputs.deployment_state }}
+          DEPLOYMENT_MODE: ${{ steps.release.outputs.deployment_mode }}
+        run: |
+          {
+            echo "## ACR Docker Build Summary"
+            echo ""
+            echo "- **Image**: \`${IMAGE:-unknown}\`"
+            if [ -n "${EXTRA_TAGS:-}" ]; then
+              echo "- **Extra Tags**: \`${EXTRA_TAGS}\`"
+            fi
+            echo "- **Push**: \`${SHOULD_PUSH}\`"
+            echo "- **Auth Mode**: \`${AUTH_MODE:-unknown}\`"
+            if [ "${USE_PERSISTENT:-false}" = "true" ]; then
+              echo "- **Buildx Builder**: \`${BUILDER_NAME}\` (persistent local cache)"
+            else
+              echo "- **Buildx Builder**: \`ephemeral\`"
+            fi
+            if [ -n "${DIGEST:-}" ]; then
+              echo "- **Digest**: \`${DIGEST}\`"
+            fi
+            echo "- **Commit SHA**: \`${GITHUB_SHA}\`"
+            if [ "${SHOULD_PUSH}" = "true" ] && [ "${NOTIFY_RELEASE}" = "true" ]; then
+              echo "- **Release Trigger**: \`${RELEASE_OUTCOME:-skipped}\` (\`${DEPLOYMENT_ID:-none}\` · \`${DEPLOYMENT_STATE:-none}\` / \`${DEPLOYMENT_MODE:-none}\`)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
