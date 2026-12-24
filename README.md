@@ -43,7 +43,7 @@ jobs:
       push: false
 ```
 
-**3. Build, Push & Trigger Signed HQ Release Controller:**
+**3. Build, Push & Trigger Signed Release Controller:**
 
 ```yaml
 jobs:
@@ -56,6 +56,7 @@ jobs:
       inject_version_build_args: true
       notify_release: true
       release_rep_id: my-service
+      release_webhook_url: ${{ vars.HQ_RELEASE_WEBHOOK_URL }}
       release_immediate: ${{ inputs.immediate == true }}
     secrets: inherit
 ```
@@ -80,6 +81,7 @@ jobs:
 | `host_acr_auth_fallback` | `true` | Allow host-managed Docker credential helper/config on self-hosted runners when ACR secrets are omitted |
 | `notify_release` | `false` | Trigger release webhook after push |
 | `release_mode` | `hq-signed` | `hq-signed` (`release-webhook-v1` HMAC-SHA256) or `n8n-legacy` |
+| `release_webhook_url` | `""` | Required when `notify_release=true` and `release_mode=hq-signed` (pass e.g. `vars.HQ_RELEASE_WEBHOOK_URL`) |
 
 ## Testing Locally
 

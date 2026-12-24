@@ -101,6 +101,16 @@ class TestAcrWorkflowStaticSafety(unittest.TestCase):
         for out_name in ("image", "tag", "digest", "auth_mode", "deployment_id"):
             self.assertIn(out_name, outputs)
 
+        # Public repo must not hardcode a private control-plane webhook URL default.
+        self.assertEqual(inputs["release_webhook_url"].get("default"), "")
+
+        # Ephemeral Buildx setup must clean up on self-hosted runners to prevent container/volume leaks.
+        setup_step = get_step(self.wf, "Setup ephemeral Buildx")
+        self.assertEqual(
+            setup_step.get("with", {}).get("cleanup"),
+            "${{ runner.environment == 'self-hosted' }}",
+        )
+
     def test_no_direct_expression_injection_in_run_blocks(self) -> None:
         steps = self.wf["jobs"]["build-and-push"]["steps"]
         for step in steps:
@@ -114,13 +124,12 @@ class TestAcrWorkflowStaticSafety(unittest.TestCase):
             )
 
     def test_public_repo_opsec_hygiene(self) -> None:
-        # Public repo must never leak internal mesh IPs, host aliases, or secrets.
+        # Public repo must never leak RFC1918 private IPs, private control-plane URLs, or credentials.
         forbidden_patterns = [
-            r"\b172\.17\.66\.\d+\b",
-            r"\b192\.168\.\d+\.\d+\b",
-            r"\bhk209\b",
-            r"\bhn06\b",
-            r"\bmac26\b",
+            r"\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b",
+            r"\b172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}\b",
+            r"\b192\.168\.\d{1,3}\.\d{1,3}\b",
+            r"https?://[^\s'\"]+/api/release/webhook",
             r"\bghp_[A-Za-z0-9]{20,}\b",
             r"\bgho_[A-Za-z0-9]{20,}\b",
             r"BEGIN (RSA|OPENSSH|EC) PRIVATE KEY",
@@ -205,12 +214,17 @@ class TestAcrWorkflowBehavior(unittest.TestCase):
         proc, _, _ = self._run_step("Validate inputs and resolve tag", bad_env, check=False)
         self.assertNotEqual(proc.returncode, 0)
 
-    def test_auth_secrets_creates_isolated_config_preserving_buildx_symlink(self) -> None:
+    def test_auth_secrets_creates_isolated_config_preserving_buildx_and_plugins_symlinks(self) -> None:
         fake_home = self.tmp_path / "home"
         buildx_dir = fake_home / ".docker" / "buildx" / "instances"
         buildx_dir.mkdir(parents=True)
         marker = buildx_dir / "tako-ci"
         marker.write_text('{"Name":"tako-ci"}', encoding="utf-8")
+
+        plugins_dir = fake_home / ".docker" / "cli-plugins"
+        plugins_dir.mkdir(parents=True)
+        plugin_marker = plugins_dir / "docker-buildx"
+        plugin_marker.write_text("#!/bin/sh\n", encoding="utf-8")
 
         fake_bin = self.tmp_path / "bin"
         fake_bin.mkdir()
@@ -243,14 +257,24 @@ class TestAcrWorkflowBehavior(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(tmp_cfg.stat().st_mode), 0o700)
         self.assertTrue((tmp_cfg / "buildx").is_symlink())
         self.assertTrue((tmp_cfg / "buildx" / "instances" / "tako-ci").is_file())
+        self.assertTrue((tmp_cfg / "cli-plugins").is_symlink())
+        self.assertTrue((tmp_cfg / "cli-plugins" / "docker-buildx").is_file())
 
-        # Cleanup step removes temp dir without touching real ~/.docker/buildx target
+        # Cleanup step removes temp dir without touching real ~/.docker/buildx or cli-plugins targets
         self._run_step("Cleanup isolated Docker config", {"ACR_TMP_DOCKER_CONFIG": str(tmp_cfg)})
         self.assertFalse(tmp_cfg.exists())
         self.assertTrue(marker.is_file(), "Cleanup must NOT delete ~/.docker/buildx target")
+        self.assertTrue(plugin_marker.is_file(), "Cleanup must NOT delete ~/.docker/cli-plugins target")
 
     def test_auth_self_hosted_cred_helper_and_legacy_config_without_secrets(self) -> None:
         registry = "registry.cn-hongkong.aliyuncs.com"
+        fake_bin = self.tmp_path / "helper_bin"
+        fake_bin.mkdir()
+        for helper_bin_name in ("docker-credential-tako-acr", "docker-credential-desktop.exe"):
+            p = fake_bin / helper_bin_name
+            p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            p.chmod(0o755)
+
         for label, cfg_obj, expected_mode in [
             ("credHelpers", {"credHelpers": {registry: "tako-acr"}}, "host-cred-helper"),
             ("credsStore", {"credsStore": "desktop.exe"}, "host-creds-store"),
@@ -267,6 +291,7 @@ class TestAcrWorkflowBehavior(unittest.TestCase):
                     {
                         "HOME": str(home),
                         "DOCKER_CONFIG": str(docker_dir),
+                        "PATH": f"{fake_bin}:{os.environ['PATH']}",
                         "SHOULD_PUSH": "true",
                         "REGISTRY": registry,
                         "RUNNER_ENV": "self-hosted",
@@ -277,6 +302,35 @@ class TestAcrWorkflowBehavior(unittest.TestCase):
                 )
                 self.assertEqual(out["auth_mode"], expected_mode)
                 self.assertNotIn("c2VjcmV0LW5ldmVyLXByaW50ZWQ=", proc.stdout + proc.stderr)
+
+    def test_auth_self_hosted_missing_helper_binary_fails_fast(self) -> None:
+        registry = "registry.cn-hongkong.aliyuncs.com"
+        for label, cfg_obj, expected_bin in [
+            ("credHelpers", {"credHelpers": {registry: "nonexistent-acr-helper"}}, "docker-credential-nonexistent-acr-helper"),
+            ("credsStore", {"credsStore": "nonexistent-store"}, "docker-credential-nonexistent-store"),
+        ]:
+            with self.subTest(case=label):
+                home = self.tmp_path / f"home_missing_{label}"
+                docker_dir = home / ".docker"
+                docker_dir.mkdir(parents=True)
+                (docker_dir / "config.json").write_text(json.dumps(cfg_obj), encoding="utf-8")
+
+                proc, _, _ = self._run_step(
+                    "Configure ACR authentication",
+                    {
+                        "HOME": str(home),
+                        "DOCKER_CONFIG": str(docker_dir),
+                        "SHOULD_PUSH": "true",
+                        "REGISTRY": registry,
+                        "RUNNER_ENV": "self-hosted",
+                        "HOST_FALLBACK": "true",
+                        "ACR_USER": "",
+                        "ACR_PASS": "",
+                    },
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(expected_bin, proc.stderr)
 
     def test_auth_rejects_github_hosted_without_secrets_and_partial_secrets(self) -> None:
         home = self.tmp_path / "home_gha"
@@ -534,6 +588,25 @@ open({str(captured)!r}, "w", encoding="utf-8").write("\\n".join(sys.argv[1:]))
         payload = json.loads(received["body"].decode("utf-8"))
         self.assertEqual(payload, {"rep_id": "devpool", "rep_url": "dp-20261224-0300"})
         self.assertEqual(out["deployment_mode"], "n8n-legacy")
+
+    def test_hq_signed_release_webhook_requires_explicit_url(self) -> None:
+        proc, _, _ = self._run_step(
+            "Trigger release notification",
+            {
+                "RELEASE_MODE": "hq-signed",
+                "REP_ID": "tako-hub",
+                "TAG": "hub-20261224-0300-g6603f3e",
+                "HQ_RELEASE_WEBHOOK_URL": "",
+                "HQ_RELEASE_WEBHOOK_SECRET": "unit-test-secret",
+                "N8N_DEPLOY_WEBHOOK": "",
+                "IMMEDIATE": "false",
+                "GITHUB_SHA": "6603f3e1234567890",
+                "GITHUB_ACTOR": "tester",
+            },
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("release_webhook_url is required", proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":

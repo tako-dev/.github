@@ -128,10 +128,10 @@ on:
         type: string
         default: ""
       release_webhook_url:
-        description: "HQ Release Controller webhook URL (used when release_mode=hq-signed)"
+        description: "Release Controller webhook URL (required when notify_release=true and release_mode=hq-signed; pass e.g. vars.HQ_RELEASE_WEBHOOK_URL)"
         required: false
         type: string
-        default: "https://hq.shiroha.tech/api/release/webhook"
+        default: ""
       release_immediate:
         description: "Request immediate release (bypass low-peak queue if supported)"
         required: false
@@ -319,10 +319,13 @@ jobs:
           if [ -n "${ACR_USER:-}" ] && [ -n "${ACR_PASS:-}" ]; then
             TMP_DOCKER_CONFIG="$(mktemp -d "${RUNNER_TEMP:-/tmp}/acr-docker-cfg.XXXXXX")"
             chmod 700 "$TMP_DOCKER_CONFIG"
-            # Preserve persistent Buildx builders (e.g. tako-ci) when using an isolated DOCKER_CONFIG.
+            # Preserve persistent Buildx builders (e.g. tako-ci) and CLI plugins when using an isolated DOCKER_CONFIG.
             HOST_DOCKER_DIR="${DOCKER_CONFIG:-$HOME/.docker}"
             if [ -d "${HOST_DOCKER_DIR}/buildx" ]; then
               ln -s "${HOST_DOCKER_DIR}/buildx" "${TMP_DOCKER_CONFIG}/buildx"
+            fi
+            if [ -d "${HOST_DOCKER_DIR}/cli-plugins" ]; then
+              ln -s "${HOST_DOCKER_DIR}/cli-plugins" "${TMP_DOCKER_CONFIG}/cli-plugins"
             fi
             printf '%s' "$ACR_PASS" | DOCKER_CONFIG="$TMP_DOCKER_CONFIG" docker login \
               "$REGISTRY" \
@@ -344,7 +347,7 @@ jobs:
 
           if [ "${RUNNER_ENV}" = "self-hosted" ] && [ "${HOST_FALLBACK}" = "true" ]; then
             MODE="$(python3 - <<'PY'
-          import json, os, pathlib, sys
+          import json, os, pathlib, shutil, sys
 
           registry = os.environ["REGISTRY"]
           cfg_dir = os.environ.get("DOCKER_CONFIG") or str(pathlib.Path.home() / ".docker")
@@ -362,14 +365,27 @@ jobs:
               sys.stderr.write(f"::error::Failed to parse host Docker config keys ({type(exc).__name__}).\n")
               raise SystemExit(1)
 
+          def require_helper_binary(helper_name: str, source_key: str) -> None:
+              bin_name = f"docker-credential-{helper_name}"
+              if not shutil.which(bin_name):
+                  sys.stderr.write(
+                      f"::error::Host Docker config references {source_key}='{helper_name}', "
+                      f"but executable '{bin_name}' was not found in PATH.\n"
+                  )
+                  raise SystemExit(1)
+
           # Key-only inspection: never read or emit any credential value.
           cred_helpers = data.get("credHelpers")
-          if isinstance(cred_helpers, dict) and (cred_helpers.get(registry) or cred_helpers.get(f"https://{registry}")):
-              print("host-cred-helper")
-              raise SystemExit(0)
+          if isinstance(cred_helpers, dict):
+              helper = cred_helpers.get(registry) or cred_helpers.get(f"https://{registry}")
+              if isinstance(helper, str) and helper.strip():
+                  require_helper_binary(helper.strip(), f"credHelpers[{registry}]")
+                  print("host-cred-helper")
+                  raise SystemExit(0)
 
           creds_store = data.get("credsStore")
           if isinstance(creds_store, str) and creds_store.strip():
+              require_helper_binary(creds_store.strip(), "credsStore")
               print("host-creds-store")
               raise SystemExit(0)
 
@@ -414,7 +430,9 @@ jobs:
         if: ${{ steps.builder.outputs.use_persistent != 'true' }}
         uses: docker/setup-buildx-action@v3
         with:
-          cleanup: false
+          # Clean up ephemeral BuildKit containers on self-hosted runners to avoid leaks;
+          # skip cleanup on disposable GitHub-hosted VMs to save post-run time.
+          cleanup: ${{ runner.environment == 'self-hosted' }}
 
       - name: Build and push image
         id: build
@@ -534,6 +552,10 @@ jobs:
           trap 'rm -f "$BODY_FILE" "$RESP_FILE"' EXIT
 
           if [ "$RELEASE_MODE" = "hq-signed" ]; then
+            if [ -z "${HQ_RELEASE_WEBHOOK_URL:-}" ]; then
+              echo "::error::release_webhook_url is required when notify_release=true and release_mode=hq-signed (pass e.g. vars.HQ_RELEASE_WEBHOOK_URL)"
+              exit 1
+            fi
             if [ -z "${HQ_RELEASE_WEBHOOK_SECRET:-}" ]; then
               echo "::error::HQ_RELEASE_WEBHOOK_SECRET is required when notify_release=true and release_mode=hq-signed"
               exit 1
